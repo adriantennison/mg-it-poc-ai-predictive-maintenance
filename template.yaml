@@ -1,0 +1,190 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: AI Predictive Maintenance Pipeline — MG IT Solutions
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 300
+    MemorySize: 512
+    Architectures: [arm64]
+    Environment:
+      Variables:
+        SENSOR_TABLE: !Ref SensorReadingsTable
+        EQUIPMENT_TABLE: !Ref EquipmentTable
+        PREDICTIONS_TABLE: !Ref PredictionsTable
+        MAINTENANCE_TABLE: !Ref MaintenanceScheduleTable
+        ALERT_TOPIC: !Ref MaintenanceAlertTopic
+        MODEL_ID: anthropic.claude-3-sonnet-20240229-v1:0
+
+Parameters:
+  AlertEmail:
+    Type: String
+  Environment:
+    Type: String
+    Default: production
+
+Resources:
+  SensorIngestionFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: functions/sensor_ingestion.handler
+      MemorySize: 1024
+      Events:
+        ApiEvent:
+          Type: Api
+          Properties:
+            Path: /sensors/ingest
+            Method: POST
+        BatchEvent:
+          Type: Api
+          Properties:
+            Path: /sensors/batch
+            Method: POST
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref SensorReadingsTable
+
+  AnomalyDetectionFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: functions/anomaly_detection.handler
+      MemorySize: 8192
+      Timeout: 600
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref SensorReadingsTable
+        - Statement:
+            Effect: Allow
+            Action: [bedrock:InvokeModel]
+            Resource: '*'
+
+  FailurePredictionFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: functions/failure_prediction.handler
+      MemorySize: 8192
+      Timeout: 900
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref PredictionsTable
+        - Statement:
+            Effect: Allow
+            Action: [bedrock:InvokeModel]
+            Resource: '*'
+
+  MaintenanceSchedulerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: functions/maintenance_scheduler.handler
+      MemorySize: 4096
+      Timeout: 600
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref MaintenanceScheduleTable
+        - SNSPublishMessagePolicy:
+            TopicArn: !Ref MaintenanceAlertTopic
+
+  DashboardApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: functions/dashboard_api.handler
+      MemorySize: 1024
+      Events:
+        EquipmentStatus:
+          Type: Api
+          Properties:
+            Path: /dashboard/equipment
+            Method: GET
+        Predictions:
+          Type: Api
+          Properties:
+            Path: /dashboard/predictions
+            Method: GET
+        Schedule:
+          Type: Api
+          Properties:
+            Path: /dashboard/schedule
+            Method: GET
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref SensorReadingsTable
+
+  MaintenancePipelineStateMachine:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      DefinitionUri: statemachine/pipeline.asl.json
+      Events:
+        ScheduledRun:
+          Type: Schedule
+          Properties:
+            Schedule: rate(1 hour)
+            Enabled: true
+
+  SensorReadingsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: equipmentId
+          AttributeType: S
+        - AttributeName: timestamp
+          AttributeType: N
+      KeySchema:
+        - AttributeName: equipmentId
+          KeyType: HASH
+        - AttributeName: timestamp
+          KeyType: RANGE
+
+  EquipmentTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: equipmentId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: equipmentId
+          KeyType: HASH
+
+  PredictionsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: equipmentId
+          AttributeType: S
+        - AttributeName: predictionTimestamp
+          AttributeType: N
+      KeySchema:
+        - AttributeName: equipmentId
+          KeyType: HASH
+        - AttributeName: predictionTimestamp
+          KeyType: RANGE
+
+  MaintenanceScheduleTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: scheduleId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: scheduleId
+          KeyType: HASH
+
+  MaintenanceAlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: Predictive Maintenance Alerts
+
+  AlertSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      Protocol: email
+      TopicArn: !Ref MaintenanceAlertTopic
+      Endpoint: !Ref AlertEmail
+
+Outputs:
+  ApiEndpoint:
+    Value: !Sub https://${ServerlessRestApi}.execute-api.${AWS::Region}.amazonaws.com/Prod/
